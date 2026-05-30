@@ -1,0 +1,362 @@
+services:
+  # =============================================================================
+  # INFRASTRUCTURE SERVICES (Internal Network Only)
+  # =============================================================================
+  
+  # MongoDB - Hot Storage
+  mongodb:
+    image: mongo:7.0
+    container_name: sidap-mongodb
+    # NO PORT MAPPING - Internal only! ✅
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: password123
+    volumes:
+      - mongodb_data:/data/db
+    networks:
+      - internal  # ← Only internal network
+    restart: unless-stopped
+
+  # Redis - Cache
+  redis:
+    image: redis:7-alpine
+    container_name: sidap-redis
+    # NO PORT MAPPING - Internal only! ✅
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal  # ← Only internal network
+    restart: unless-stopped
+
+  # PostgreSQL - User/Device Metadata
+  postgres:
+    image: postgres:15-alpine
+    container_name: sidap-postgres
+    # NO PORT MAPPING - Internal only! ✅
+    environment:
+      POSTGRES_USER: sidap
+      POSTGRES_PASSWORD: password123
+      POSTGRES_DB: sidap
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal  # ← Only internal network
+    restart: unless-stopped
+
+  # Zookeeper (for Kafka)
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: sidap-zookeeper
+    # NO PORT MAPPING - Internal only! ✅
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - internal  # ← Only internal network
+    restart: unless-stopped
+
+  # Kafka - Message Streaming
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: sidap-kafka
+    depends_on:
+      - zookeeper
+    # NO PORT MAPPING - Internal only! ✅
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+    networks:
+      - internal  # ← Only internal network
+    restart: unless-stopped
+
+  # =============================================================================
+  # MONITORING/ADMIN TOOLS (External Access for Development)
+  # =============================================================================
+  
+  # Kafka UI (for monitoring)
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: sidap-kafka-ui
+    ports:
+      - "8081:8080"  # ← Exposed for development (localhost:8081)
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    depends_on:
+      - kafka
+    networks:
+      - internal  # Can access internal services
+      - external  # Can be accessed from outside
+    restart: unless-stopped
+
+  # =============================================================================
+  # MICROSERVICES (Configure based on exposure needs)
+  # =============================================================================
+  
+  # API Gateway - Public Entry Point
+  api-gateway:
+    build:
+      context: ./backend/api-gateway
+      dockerfile: Dockerfile
+    container_name: sidap-api-gateway
+    ports:
+      - "8080:8080"  # ← PUBLIC: Exposed to internet
+    environment:
+      - NODE_ENV=production
+      - PORT=8080
+      - REDIS_URL=redis://redis:6379
+      - AUTH_SERVICE_URL=http://auth-service:8082
+      - INGESTION_SERVICE_URL=http://ingestion-service:8081
+      - QUERY_SERVICE_URL=http://query-service:8083
+      - DEVICE_SERVICE_URL=http://device-management-service:8084
+      - JWT_SECRET=${JWT_SECRET:-change-me-in-production}
+      # Production rate limiting
+      - RATE_LIMIT_MAX=100
+      - CIRCUIT_BREAKER_ENABLED=true
+    depends_on:
+      - redis
+      - auth-service
+      - ingestion-service
+      - device-management-service
+    networks:
+      - external  # ← Can receive internet traffic
+      - internal  # ← Can talk to internal services
+    restart: unless-stopped
+
+  # Auth Service - Internal Only
+  auth-service:
+    build:
+      context: ./backend/auth-service
+      dockerfile: Dockerfile
+    container_name: sidap-auth-service
+    # NO PORT MAPPING - Only accessible via API Gateway! ✅
+    environment:
+      - NODE_ENV=production
+      - PORT=8082
+      - DATABASE_URL=postgresql://sidap:password123@postgres:5432/sidap
+      - REDIS_URL=redis://redis:6379
+      - JWT_SECRET=${JWT_SECRET:-change-me-in-production}
+      - JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET:-change-me-refresh}
+      # Production settings
+      - AUTH_RATE_LIMIT_MAX=100
+      - BCRYPT_SALT_ROUNDS=12
+      - BCRYPT_WORKER_POOL_ENABLED=true
+      - BCRYPT_WORKER_POOL_SIZE=4
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - internal  # ← ONLY internal network
+    restart: unless-stopped
+
+  # Ingestion Service - Internal Only
+  ingestion-service:
+    build:
+      context: ./backend/ingestion-service
+      dockerfile: Dockerfile
+    container_name: sidap-ingestion-service
+    # NO PORT MAPPING - Only accessible via API Gateway! ✅
+    environment:
+      - NODE_ENV=production
+      - PORT=8081
+      - KAFKA_BROKERS=kafka:9092
+      - REDIS_URL=redis://redis:6379
+      - AUTH_SERVICE_URL=http://auth-service:8082
+    depends_on:
+      - kafka
+      - redis
+      - auth-service
+    networks:
+      - internal  # ← ONLY internal network
+    restart: unless-stopped
+
+  # Query Service - Internal Only
+  query-service:
+    build:
+      context: ./backend/query-service
+      dockerfile: Dockerfile
+    container_name: sidap-query-service
+    # NO PORT MAPPING - Only accessible via API Gateway! ✅
+    environment:
+      - NODE_ENV=production
+      - PORT=8083
+      - MONGODB_URI=mongodb://admin:password123@mongodb:27017/sidap?authSource=admin
+      - REDIS_URL=redis://redis:6379
+      - AUTH_SERVICE_URL=http://auth-service:8082
+    depends_on:
+      - mongodb
+      - redis
+      - auth-service
+    networks:
+      - internal  # ← ONLY internal network
+    restart: unless-stopped
+
+  # Device Management Service - Internal Only
+  device-management-service:
+    build:
+      context: ./backend/device-management-service
+      dockerfile: Dockerfile
+    container_name: sidap-device-service
+    # NO PORT MAPPING - Only accessible via API Gateway! ✅
+    environment:
+      - NODE_ENV=production
+      - PORT=8084
+      - DATABASE_URL=postgresql://sidap:password123@postgres:5432/sidap
+      - REDIS_URL=redis://redis:6379
+      - AUTH_SERVICE_URL=http://auth-service:8082
+      - JWT_SECRET=${JWT_SECRET:-change-me-in-production}
+    depends_on:
+      - postgres
+      - redis
+      - auth-service
+    networks:
+      - internal  # ← ONLY internal network
+    restart: unless-stopped
+
+  # Stream Processing Service - Internal Only
+  stream-processing-service:
+    build:
+      context: ./backend/stream-processing-service
+      dockerfile: Dockerfile
+    container_name: sidap-stream-processing
+    # NO PORT MAPPING - Pure background worker! ✅
+    environment:
+      - NODE_ENV=production
+      - KAFKA_BROKERS=kafka:9092
+      - MONGODB_URI=mongodb://admin:password123@mongodb:27017/sidap?authSource=admin
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      - kafka
+      - mongodb
+    networks:
+      - internal  # ← ONLY internal network
+    restart: unless-stopped
+
+  # Alert Service - Internal Only
+  alert-service:
+    build:
+      context: ./backend/alert-service
+      dockerfile: Dockerfile
+    container_name: sidap-alert-service
+    # NO PORT MAPPING - Internal background worker! ✅
+    environment:
+      - NODE_ENV=production
+      - PORT=8085
+      - KAFKA_BROKERS=kafka:9092
+      - KAFKA_CLIENT_ID=alert-service
+      - KAFKA_GROUP_ID=alert-service-group
+      - MONGODB_URI=mongodb://admin:password123@mongodb:27017/sidap?authSource=admin
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      - kafka
+      - mongodb
+      - redis
+    networks:
+      - internal
+    restart: unless-stopped
+
+  # Notification Service - Internal Only
+  notification-service:
+    build:
+      context: ./backend/notification-service
+      dockerfile: Dockerfile
+    container_name: sidap-notification-service
+    # NO PORT MAPPING - Internal background worker! ✅
+    environment:
+      - NODE_ENV=production
+      - PORT=8086
+      - KAFKA_BROKERS=kafka:9092
+      - KAFKA_CLIENT_ID=notification-service
+      - KAFKA_GROUP_ID=notification-service-group
+      - EMAIL_ENABLED=false
+      - EMAIL_PROVIDER=console
+      - WEBHOOK_ENABLED=true
+      - SLACK_ENABLED=false
+    depends_on:
+      - kafka
+    networks:
+      - internal
+    restart: unless-stopped
+
+  # Archival Service - Internal Only
+  archival-service:
+    build:
+      context: ./backend/archival-service
+      dockerfile: Dockerfile
+    container_name: sidap-archival-service
+    # NO PORT MAPPING - Internal background worker! ✅
+    environment:
+      - NODE_ENV=production
+      - PORT=8089
+      - MONGODB_URI=mongodb://admin:password123@mongodb:27017/sidap?authSource=admin
+      - COMPRESSION_ENABLED=true
+    depends_on:
+      - mongodb
+    networks:
+      - internal
+    restart: unless-stopped
+
+  # Analytics Service (Python/Flask) - Internal Only
+  analytics-service:
+    build:
+      context: ./backend/analytics-service
+      dockerfile: Dockerfile
+    container_name: sidap-analytics-service
+    # NO PORT MAPPING - Only accessible via API Gateway! ✅
+    environment:
+      - FLASK_ENV=production
+      - PORT=8088
+      - MONGODB_URI=mongodb://admin:password123@mongodb:27017
+      - MONGODB_DB=sidap
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - ANOMALY_DETECTION_ENABLED=true
+      - METRICS_ENABLED=true
+    depends_on:
+      - mongodb
+      - redis
+    networks:
+      - internal
+    restart: unless-stopped
+
+  # Frontend - Public Entry Point
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: sidap-frontend
+    ports:
+      - "3000:80"  # ← PUBLIC: Exposed to internet
+    depends_on:
+      - api-gateway
+    networks:
+      - external  # ← Can receive internet traffic
+      - internal  # ← Can proxy to api-gateway
+    restart: unless-stopped
+
+volumes:
+  mongodb_data:
+  redis_data:
+  postgres_data:
+
+# =============================================================================
+# NETWORK ISOLATION CONFIGURATION
+# =============================================================================
+networks:
+  # External network - Exposed to the internet
+  external:
+    driver: bridge
+    # Public services can be accessed from host
+  
+  # Internal network - Completely isolated
+  internal:
+    driver: bridge
+    internal: true  # ← CRITICAL: No internet access!
+    # Services on this network can ONLY talk to each other
+    # Internet CANNOT reach services on this network
